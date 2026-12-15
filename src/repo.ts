@@ -279,8 +279,9 @@ export async function isSessionRevoked(env: Env, tokenId: string): Promise<boole
 export const SERVER_COLUMNS =
   "id, label, access_key_id, access_key_secret, region_id, site, instance_id, " +
   "quota_gb, threshold_gb, remark, traffic_used, instance_status, stop_mode, stopped_mode, " +
-  "public_ip, traffic_checked_at, status_checked_at, monthly_cost, balance_amount, " +
-  "billing_currency, billing_cycle, billing_updated_at, billing_error, created_at, sort_order";
+  "public_ip, traffic_checked_at, status_checked_at, monthly_cost, account_monthly_cost, " +
+  "account_bill_detail, balance_amount, billing_currency, billing_cycle, " +
+  "billing_updated_at, billing_error, created_at, sort_order";
 
 // Only two site values; anything else normalises to the China site so dirty
 // data never reaches endpoint resolution.
@@ -320,6 +321,10 @@ export interface ServerView {
   traffic_checked_at: number;
   status_checked_at: number;
   monthly_cost: number | null;
+  /** Account-level monthly bill (QueryBillOverview total); null = not fetched yet. */
+  account_monthly_cost: number | null;
+  /** Per-product breakdown of the account bill, JSON [{product, amount}]; "" = none yet. */
+  account_bill_detail: string;
   balance_amount: number | null;
   billing_currency: string;
   billing_cycle: string;
@@ -353,6 +358,8 @@ async function serverRow(env: Env, row: Row, decryptSecret = false): Promise<Ser
     traffic_checked_at: asInt(row["traffic_checked_at"]),
     status_checked_at: asInt(row["status_checked_at"]),
     monthly_cost: asOptNum(row["monthly_cost"]),
+    account_monthly_cost: asOptNum(row["account_monthly_cost"]),
+    account_bill_detail: asStr(row["account_bill_detail"]),
     balance_amount: asOptNum(row["balance_amount"]),
     billing_currency: asStr(row["billing_currency"]),
     billing_cycle: asStr(row["billing_cycle"]),
@@ -497,8 +504,9 @@ export async function upsertServer(env: Env, payload: ServerPayload): Promise<nu
       instance !== asStr(existing["instance_id"]) ||
       site !== normalizeSite(existing["site"]);
     const resetBilling = billingChanged
-      ? ", monthly_cost=NULL, balance_amount=NULL, billing_currency='', " +
-        "billing_cycle='', billing_updated_at=0, billing_error=''"
+      ? ", monthly_cost=NULL, account_monthly_cost=NULL, account_bill_detail=NULL, " +
+        "balance_amount=NULL, billing_currency='', billing_cycle='', " +
+        "billing_updated_at=0, billing_error=''"
       : "";
     await execute(
       env.DB,
@@ -617,6 +625,9 @@ export async function updateServerSite(
 
 export interface BillingUpdate {
   monthlyCost?: number | null;
+  accountMonthlyCost?: number | null;
+  /** JSON [{product, amount}] or null to keep the old value. */
+  accountBillDetail?: string | null;
   balance?: number | null;
   currency?: string;
   cycle?: string;
@@ -639,6 +650,14 @@ export async function updateServerBilling(
     sets.push("monthly_cost=?");
     params.push(Number(opts.monthlyCost));
   }
+  if (opts.accountMonthlyCost !== null && opts.accountMonthlyCost !== undefined) {
+    sets.push("account_monthly_cost=?");
+    params.push(Number(opts.accountMonthlyCost));
+  }
+  if (opts.accountBillDetail !== null && opts.accountBillDetail !== undefined) {
+    sets.push("account_bill_detail=?");
+    params.push(String(opts.accountBillDetail));
+  }
   if (opts.balance !== null && opts.balance !== undefined) {
     sets.push("balance_amount=?");
     params.push(Number(opts.balance));
@@ -648,6 +667,16 @@ export async function updateServerBilling(
     params.push(String(opts.currency));
   }
   if (opts.cycle) {
+    // Never display last month's cached amount under a newly fetched cycle.
+    if (opts.monthlyCost == null) {
+      sets.push("monthly_cost=CASE WHEN billing_cycle=? THEN monthly_cost END");
+      params.push(opts.cycle);
+    }
+    if (opts.accountMonthlyCost == null) {
+      sets.push("account_monthly_cost=CASE WHEN billing_cycle=? THEN account_monthly_cost END",
+        "account_bill_detail=CASE WHEN billing_cycle=? THEN account_bill_detail END");
+      params.push(opts.cycle, opts.cycle);
+    }
     sets.push("billing_cycle=?");
     params.push(String(opts.cycle));
   }
@@ -700,6 +729,29 @@ export interface TrafficSample {
   ts: number;
   used: number;
   status: string;
+}
+
+/** Use the existing 72h samples and (server_id, ts) index. No per-tick writes. */
+export async function dailyTrafficByServer(
+  env: Env,
+  start: number,
+  end: number,
+): Promise<Map<number, number>> {
+  const rows = await query<{ id: number; used: number | null }>(
+    env.DB,
+    `SELECT s.id,
+      (SELECT used FROM traffic_samples WHERE server_id=s.id AND ts>=? AND ts<?
+       ORDER BY ts DESC, rowid DESC LIMIT 1) -
+      (SELECT used FROM traffic_samples WHERE server_id=s.id AND ts>=? AND ts<?
+       ORDER BY ts, rowid LIMIT 1) AS used
+     FROM servers s`,
+    [start, end, start, end],
+  );
+  const daily = new Map<number, number>();
+  for (const { id, used } of rows) {
+    if (used !== null) daily.set(id, Math.max(0, used));
+  }
+  return daily;
 }
 
 export async function addSample(

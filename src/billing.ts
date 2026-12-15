@@ -1,6 +1,6 @@
 /**
  * Billing snapshot: this month's instance bill (DescribeInstanceBill) +
- * account balance (QueryAccountBalance), persisted to D1.
+ * account bill (QueryBillOverview) + balance (QueryAccountBalance), persisted to D1.
  *
  * Port of `app/billing.py` (BeacherZ/cdt-management, commit 3ccf6a7).
  *
@@ -15,11 +15,14 @@
  * — so it is not imported here even though the task listed it.
  */
 
+import { parseBillDetail } from "./bill-detail";
 import type { Env } from "./env";
 import {
   getAccountBalance,
+  getBillOverview,
   getInstanceBill,
   type AliyunAccount,
+  type BillOverviewItem,
 } from "./aliyun";
 import {
   addEvent,
@@ -39,6 +42,10 @@ export const DEFAULT_BILL_TTL = 6 * 3600;
 
 export interface BillingSnapshot {
   monthly_cost: number | null;
+  /** Account-level monthly bill (QueryBillOverview total, all products). */
+  account_monthly_cost: number | null;
+  /** Per-product breakdown of the account bill, largest first; null = not fetched. */
+  account_bill_items: BillOverviewItem[] | null;
   balance: number | null;
   currency: string;
   cycle: string;
@@ -47,6 +54,10 @@ export interface BillingSnapshot {
 
 export interface BillingSummary {
   monthly_cost: number | null;
+  /** Account-level monthly bill (QueryBillOverview total, all products). */
+  account_monthly_cost: number | null;
+  /** Per-product breakdown of the account bill, largest first; null = not fetched. */
+  account_bill_items: BillOverviewItem[] | null;
   balance: number | null;
   currency: string;
   cycle: string;
@@ -104,7 +115,7 @@ function toAccount(server: ServerView): AliyunAccount {
 /**
  * Fetch one server's bill + balance and persist the snapshot.
  * Returns the snapshot, or null when billing is disabled or the server
- * does not exist. The two APIs fail independently: a balance permission
+ * does not exist. The three APIs fail independently: a balance permission
  * error must not discard the bill figure (and vice versa).
  */
 export async function refreshServer(
@@ -122,6 +133,8 @@ export async function refreshServer(
   const cycle = currentCycle(config);
   const account = toAccount(server);
   let cost: number | null = null;
+  let accountCost: number | null = null;
+  let accountItems: BillOverviewItem[] | null = null;
   let balance: number | null = null;
   let currency = "";
   let detectedSite = "";
@@ -131,6 +144,17 @@ export async function refreshServer(
     const bill = await getInstanceBill(env, account, cycle);
     cost = bill.total;
     detectedSite = bill.site;
+  } catch (exc) {
+    errors.push(exc instanceof Error ? exc.message : String(exc));
+  }
+
+  // Account-level bill: same cycle, fails independently — a
+  // QueryBillOverview error must not discard the instance bill or balance.
+  try {
+    const overview = await getBillOverview(env, account, cycle);
+    accountCost = overview.total;
+    accountItems = overview.items;
+    detectedSite = detectedSite || overview.site;
   } catch (exc) {
     errors.push(exc instanceof Error ? exc.message : String(exc));
   }
@@ -161,13 +185,23 @@ export async function refreshServer(
   const errorText = errors.join("；");
   await updateServerBilling(env, serverId, {
     monthlyCost: cost,
+    accountMonthlyCost: accountCost,
+    accountBillDetail: accountItems === null ? null : JSON.stringify(accountItems),
     balance,
     currency,
-    cycle: cost !== null ? cycle : "",
+    cycle: cost !== null || accountCost !== null ? cycle : "",
     error: errorText,
   });
   await markTransition(env, server, errorText);
-  return { monthly_cost: cost, balance, currency, cycle, error: errorText };
+  return {
+    monthly_cost: cost,
+    account_monthly_cost: accountCost,
+    account_bill_items: accountItems,
+    balance,
+    currency,
+    cycle,
+    error: errorText,
+  };
 }
 
 /**
@@ -240,6 +274,8 @@ export function summaryOf(
   const nowCycle = currentCycle(config);
   return {
     monthly_cost: server.monthly_cost,
+    account_monthly_cost: server.account_monthly_cost,
+    account_bill_items: parseBillDetail(server.account_bill_detail),
     balance: server.balance_amount,
     currency: server.billing_currency || "CNY",
     cycle,

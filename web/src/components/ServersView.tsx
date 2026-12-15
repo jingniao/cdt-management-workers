@@ -523,7 +523,7 @@ function balanceText(billing: Billing): string {
   return money(billing.balance, billing.currency)
 }
 
-/** 本月账单 + 账户余额。数据来自 BSS，后台每 30 分钟刷一次，这里只负责展示。 */
+/** 实例本月账单 + 账户当月账单 + 账户余额。数据来自 BSS，后台默认每 6 小时刷新一次，这里只负责展示。 */
 function CostRow({
   billing,
   busy,
@@ -541,14 +541,24 @@ function CostRow({
     : billing.updated_at
       ? `更新于 ${clockText(billing.updated_at)}`
       : '还没有查询过'
+  // 账户账单按产品明细，悬停在“账户”数字上可见。
+  const detailHint = billing.account_bill_items?.length
+    ? `\n明细：${billing.account_bill_items.map((i) => `${i.product} ${money(i.amount, billing.currency)}`).join('，')}`
+    : ''
 
   if (compact) {
     return (
       <div className="cost-row compact" title={hint}>
         <span className="cost-item">
-          <span className="cost-key">本月</span>
+          <span className="cost-key">实例</span>
           <b className={billing.monthly_cost === null ? 'dim' : ''}>
             {money(billing.monthly_cost, billing.currency)}
+          </b>
+        </span>
+        <span className="cost-item" title={hint + detailHint}>
+          <span className="cost-key">账户</span>
+          <b className={billing.account_monthly_cost === null ? 'dim' : ''}>
+            {money(billing.account_monthly_cost, billing.currency)}
           </b>
         </span>
         <span className="cost-item">
@@ -580,9 +590,16 @@ function CostRow({
   return (
     <div className="cost-row">
       <span className="cost-item" title={hint}>
-        <span className="cost-key">本月</span>
+        <span className="cost-key">实例</span>
         <b className={billing.monthly_cost === null ? 'dim' : ''}>
           {money(billing.monthly_cost, billing.currency)}
+        </b>
+        {billing.stale && <i className="cost-stale">上月</i>}
+      </span>
+      <span className="cost-item" title={hint + detailHint}>
+        <span className="cost-key">账户</span>
+        <b className={billing.account_monthly_cost === null ? 'dim' : ''}>
+          {money(billing.account_monthly_cost, billing.currency)}
         </b>
         {billing.stale && <i className="cost-stale">上月</i>}
       </span>

@@ -9,6 +9,7 @@
  * 唯一在脚本之外统一加的一行是「📍 地域」。
  */
 
+import { parseBillDetail } from "./bill-detail";
 import type { Message } from "./notify";
 
 export const SEP = "━━━━━━━━━━━━━━━";
@@ -101,19 +102,23 @@ export function stopTail(servers: ServerInfo[]): string {
 
 /** 服务器行（来自 repo.listServers / 阿里云实例快照的并集视图）。 */
 export interface ServerInfo {
+  id?: number | string;
   label?: string;
   instance_id?: string;
   public_ip?: string;
   stopped_mode?: string;
   instance_status?: string;
-  traffic_used?: number | string;
-  threshold_gb?: number | string;
+  traffic_used?: number | string | null;
+  threshold_gb?: number | string | null;
   region_id?: string;
-  quota_gb?: number | string;
+  quota_gb?: number | string | null;
   monthly_cost?: number | string | null;
+  /** Account-level monthly bill (QueryBillOverview total, all products). */
+  account_monthly_cost?: number | string | null;
+  /** Per-product breakdown of the account bill, JSON [{product, amount}]. */
+  account_bill_detail?: string | null;
   balance_amount?: number | string | null;
   billing_currency?: string;
-  [key: string]: unknown;
 }
 
 export function escapeHtml(value: string): string {
@@ -127,6 +132,11 @@ export function escapeHtml(value: string): string {
 
 function labelOf(server: ServerInfo): string {
   return escapeHtml(String(server.label ?? ""));
+}
+
+/** Prefer the unique instance ID to a potentially shared alias. */
+function titleServer(server: ServerInfo): string {
+  return server.instance_id?.trim() || server.label?.trim() || "";
 }
 
 function instanceOf(server: ServerInfo): string {
@@ -186,6 +196,7 @@ function usedLine(server: ServerInfo): string {
 export const SCOPE_GROUP = "换班组";
 export const SCOPE_KEEPALIVE = "单机保活";
 export const SCOPE_IDLE = "闲散手动";
+export const SCOPE_MANUAL = "手动";
 
 export function scopeTag(
   groupName = "",
@@ -246,7 +257,7 @@ function makeMessage(kind: string, titleHtml: string, title: string, body: strin
 }
 
 function titled(kind: string, emoji: string, title: string, body: string): Message {
-  return makeMessage(kind, `${emoji} <b>${title}</b>`, title, body);
+  return makeMessage(kind, `${emoji} <b>${escapeHtml(title)}</b>`, title, body);
 }
 
 // --------------------------------------------------------------------------
@@ -361,10 +372,12 @@ export function shiftDone(
       ),
     );
   if (delayed) {
-    return titled("shift_done", "✅", titleOf("换班成功", groupName, SCOPE_GROUP, "延迟恢复"), body);
+    const server = titleServer(duty);
+    const note = server ? `延迟恢复，${server}` : "延迟恢复";
+    return titled("shift_done", "✅", titleOf("换班成功", groupName, SCOPE_GROUP, note), body);
   }
   const event = manual ? "手动换班完成" : "换班完成";
-  return titled("shift_done", "✅", titleOf(event, groupName), body);
+  return titled("shift_done", "✅", titleOf(event, groupName, SCOPE_GROUP, titleServer(duty)), body);
 }
 
 export function shiftFailover(
@@ -384,7 +397,7 @@ export function shiftFailover(
   return titled(
     "shift_failover",
     "⚠️",
-    titleOf("故障转移", groupName),
+    titleOf("故障转移", groupName, SCOPE_GROUP, titleServer(duty)),
     `📢 <b>故障转移</b>：${cause}，已启用备用实例。\n${SEP}\n` + joinBlocks(parts),
   );
 }
@@ -427,7 +440,7 @@ export function limitStop(
   return titled(
     "limit_stop",
     "🚨",
-    titleOf("全局熔断", groupName),
+    titleOf("全局熔断", groupName, SCOPE_GROUP, titleServer(server)),
     [
       `当班实例流量超限，该换班组没有启用故障转移，${stopped}。`,
       "如有需要，请开启故障转移或者去管理后台手动点击“立即换班”。",
@@ -453,7 +466,7 @@ export function overLimit(
   return titled(
     "limit_stop",
     "🚨",
-    titleOf("超限停机", "", scope),
+    titleOf("超限停机", "", scope, titleServer(server)),
     [
       `流量已到阈值，${paused}，不再自动开机。`,
       "流量回落到阈值以下（流量包重置或调高阈值）后自动恢复。",
@@ -478,8 +491,8 @@ export function recovery(
 ): Message {
   const title =
     kind === "keepalive"
-      ? titleOf("抢占恢复", "", SCOPE_KEEPALIVE)
-      : titleOf("抢占恢复", groupName);
+      ? titleOf("抢占恢复", "", SCOPE_KEEPALIVE, titleServer(server))
+      : titleOf("抢占恢复", groupName, SCOPE_GROUP, titleServer(server));
   const lines = [
     headline,
     "",
@@ -492,6 +505,55 @@ export function recovery(
     SEP,
   ];
   return titled(kind, "🟢", title, lines.join("\n"));
+}
+
+export function powerOn(
+  server: ServerInfo,
+  ddnsStatus: string,
+  scope: string,
+): Message {
+  const lines = [
+    "实例已开机，正在运行。",
+    "",
+    `🖥 ${labelOf(server)}`,
+    `┃ 📦 实例：<code>${instanceOf(server)}</code>`,
+    `┃ 🌐 ＩＰ：${ipOf(server)}`,
+    `┃ 📍 地域：${regionOf(server)}`,
+    `┃ ☁️ DDNS：${ddnsStatus}`,
+    "┃ 🟢 状态：Running",
+    SEP,
+  ];
+  return titled(
+    "power_on",
+    "🟢",
+    titleOf("已开机", "", scope, titleServer(server)),
+    lines.join("\n"),
+  );
+}
+
+export function powerOff(
+  server: ServerInfo,
+  scope: string,
+  mode: string | null = null,
+): Message {
+  const modeText = mode ? modeLabel(mode) : "";
+  const head = modeText ? `实例即将关机（${modeText}）。` : "实例即将关机。";
+  const lines = [
+    head,
+    "",
+    `🖥 ${labelOf(server)}`,
+    `┃ 📦 实例：<code>${instanceOf(server)}</code>`,
+    `┃ 🌐 ＩＰ：${ipOf(server)}`,
+    `┃ 📍 地域：${regionOf(server)}`,
+    `┃ ${stateIcon(server)} 状态：${statusOf(server)}`,
+    SEP,
+  ];
+  return titled(
+    "power_off",
+    "🛑",
+    titleOf("即将关机", "", scope, titleServer(server)),
+    lines.join("\n"),
+  );
 }
 
 export function shiftError(
@@ -528,7 +590,7 @@ export function shiftError(
   return titled(
     "shift_error",
     "⚠️",
-    titleOf("换班异常", groupName),
+    titleOf("换班异常", groupName, SCOPE_GROUP, titleServer(duty)),
     `⏳ <b>换班超时：换班指令已执行 ${minutes} 分钟，但状态未就绪。</b>\n\n` +
       joinBlocks(parts),
   );
@@ -563,7 +625,27 @@ function balanceText(server: ServerInfo): string {
   return money(server.balance_amount, server.billing_currency);
 }
 
-export function reportBlock(server: ServerInfo): string {
+/**
+ * Per-product breakdown of the account bill, as one footer line, e.g.
+ * "┃ 🧾 明细：云服务器ECS $0.02，CDT $0.04". Empty string when the
+ * breakdown was never fetched. Top 5 items only, so the footer stays short.
+ */
+function billDetailLine(server: ServerInfo): string {
+  const items = parseBillDetail(server.account_bill_detail)?.slice(0, 5) ?? [];
+  if (items.length === 0) {
+    return "";
+  }
+  const parts = items.map(
+    (i) => `${escapeHtml(i.product)} ${money(i.amount, server.billing_currency)}`,
+  );
+  return `┃ 🧾 明细：${parts.join("，")}`;
+}
+
+function dailyLine(used?: number): string {
+  return `┃ 📈 当日流量：${used == null ? "—" : used.toFixed(2) + " GB"}`;
+}
+
+export function reportBlock(server: ServerInfo, daily?: number): string {
   const used = usedOf(server);
   const quota = Number(server.quota_gb ?? 0) || 200.0;
   const remain = quota - used;
@@ -574,21 +656,69 @@ export function reportBlock(server: ServerInfo): string {
     `┃ 📦 实例：<code>${instanceOf(server)}</code>`,
     `┃ 🌐 ＩＰ：${ipOf(server)}`,
     `┃ 📍 地域：${regionOf(server)}`,
-    `┃ 💰 费用：${money(server.monthly_cost, server.billing_currency)}`,
+    `┃ 💰 实例当月费用：${money(server.monthly_cost, server.billing_currency)}`,
+    `┃ 🧾 账户当月账单：${money(server.account_monthly_cost, server.billing_currency)}`,
+    billDetailLine(server),
     `┃ 💳 余额：${balanceText(server)}`,
-    `┃ 📈 流量：${used.toFixed(2)} GB`,
+    dailyLine(daily),
+    `┃ 📦 当月流量：${used.toFixed(2)} GB`,
     `┃ 💾 剩余：${remain.toFixed(2)} GB`,
     `┃ 🔥 使用率：${percent.toFixed(2)}%  ${color}`,
-  ].join("\n");
+    // billDetailLine() returns "" before the breakdown is fetched; drop it
+    // so the report has no blank line.
+  ].filter((line) => line !== "").join("\n");
 }
 
-export function dailyReport(servers: ServerInfo[], timestamp: string): Message {
+export function dailyReport(
+  servers: ServerInfo[],
+  timestamp: string,
+  dailyById: Map<number, number>,
+  date: string,
+): Message {
   return makeMessage(
     "daily_report",
     "📊 <b>CDT-Management 每日报告</b>",
     "CDT-Management 每日报告",
-    servers.map((s) => reportBlock(s)).join("\n\n") + `\n\n⏰ 更新时间：${timestamp}`,
+    `📅 ${date}\n\n` + servers.map((s) => reportBlock(s, dailyById.get(Number(s.id)))).join("\n\n") + `\n\n⏰ 更新时间：${timestamp}`,
   );
+}
+
+export function trafficFooter(
+  servers: ServerInfo[],
+  dailyById: Map<number, number>,
+): string {
+  const fmt = (value: number): string =>
+    value
+      .toFixed(2)
+      .replace(/0+$/, "")
+      .replace(/\.$/, "");
+  const blocks = servers.map((server) => {
+    const used = Number(server.traffic_used ?? 0) || 0;
+    const quota = Number(server.quota_gb ?? 0) || 200.0;
+    const percent = quota > 0 ? (used / quota) * 100 : 0.0;
+    const daily = dailyById.get(Number(server.id));
+    const label = escapeHtml(String(server.label ?? ""));
+    const instanceId = escapeHtml(String(server.instance_id ?? ""));
+    const head =
+      label && instanceId
+        ? `🖥 ${label}（${instanceId}）`
+        : `🖥 ${label || instanceId}`;
+    const lines = [
+      head,
+      dailyLine(daily),
+      `┃ 📦 当月流量：${used.toFixed(2)} GB / ${fmt(quota)} GB (${percent.toFixed(2)}%)`,
+      `┃ 💰 实例当月费用：${money(server.monthly_cost, server.billing_currency)}`,
+      `┃ 🧾 账户当月账单：${money(server.account_monthly_cost, server.billing_currency)}`,
+      `┃ 💳 账户余额：${money(server.balance_amount, server.billing_currency)}`,
+    ];
+    const detail = billDetailLine(server);
+    if (detail) {
+      // Breakdown goes right after the account total, before the balance.
+      lines.splice(lines.length - 1, 0, detail);
+    }
+    return lines.join("\n");
+  });
+  return `📊 流量与费用\n${blocks.join("\n\n")}`;
 }
 
 export function shiftPeriod(slotName: string, start: string, end: string): string {

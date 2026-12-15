@@ -15,6 +15,8 @@
  */
 
 import type { Env } from "./env";
+import { dayKey, zonedToUtc } from "./timezone";
+import * as messages from "./messages";
 import * as repo from "./repo";
 
 /** 与 Python `notify.Message` 对应。`titleHtml`/`body` 是 CONTRACT 约定的字段名，
@@ -137,9 +139,20 @@ export async function sendAll(
   message: Message,
 ): Promise<Record<string, string>> {
   const results: Record<string, string> = {};
-  for (const channel of enabledChannels(env, config)) {
+  const channels = enabledChannels(env, config);
+  if (!channels.length) return results;
+  let withFooter = message;
+  if (env.DB) {
     try {
-      await send(env, config, channel, message);
+      withFooter = await withTrafficFooter(env, config, message);
+    } catch (exc) {
+      // A failed accounting query must not suppress the original alert.
+      console.warn("流量与费用读取失败，仅发送事件通知", safeError(exc, config));
+    }
+  }
+  for (const channel of channels) {
+    try {
+      await send(env, config, channel, withFooter);
       results[channel] = "ok";
     } catch (exc) {
       const safe = safeError(exc, config);
@@ -148,6 +161,42 @@ export async function sendAll(
     }
   }
   return results;
+}
+
+/** A delayed report uses its scheduled date, even after midnight. */
+export async function dailyTraffic(env: Env, tz: string, date = dayKey(tz, Math.floor(Date.now() / 1000))) {
+  const [year, month, day] = date.split("-").map(Number) as [number, number, number];
+  const start = zonedToUtc(tz, year, month, day, 0, 0);
+  const end = zonedToUtc(tz, year, month, day + 1, 0, 0);
+  return repo.dailyTrafficByServer(env, start, end);
+}
+
+/**
+ * Append the traffic/cost footer to an event notification, so every report
+ * carries the day's and month's numbers after the main event (like the
+ * CDT Monitor daily report). The daily report itself already has these
+ * numbers per server, so it is left alone.
+ */
+export async function withTrafficFooter(
+  env: Env,
+  config: Record<string, string>,
+  message: Message,
+): Promise<Message> {
+  if (message.kind === "daily_report") return message;
+  const servers = await repo.listServers(env);
+  if (servers.length === 0) return message;
+  const tz = config["timezone"] || "Asia/Shanghai";
+  const dailyById = await dailyTraffic(env, tz);
+  const footer = messages.trafficFooter(servers, dailyById);
+  const html = `\n\n${footer}`;
+  const text = `\n\n${stripTags(footer)}`;
+  return {
+    ...message,
+    body: `${message.body}${html}`,
+    bodyHtml: message.bodyHtml ? `${message.bodyHtml}${html}` : undefined,
+    html: message.html ? `${message.html}${html}` : undefined,
+    text: message.text ? `${message.text}${text}` : undefined,
+  };
 }
 
 /** 把 sendAll 的返回值翻成一句写进事件进度的话。

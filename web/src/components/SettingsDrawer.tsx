@@ -84,6 +84,7 @@ export default function SettingsDrawer({ settings, onClose, onSaved }: Props) {
         notify_on_limit_stop: form.notify_on_limit_stop,
         notify_on_error: form.notify_on_error,
         notify_on_keepalive: form.notify_on_keepalive,
+        notify_on_power: form.notify_on_power,
         ddns: {
           enabled: form.ddns.enabled,
           provider: form.ddns.provider,
@@ -295,7 +296,7 @@ export default function SettingsDrawer({ settings, onClose, onSaved }: Props) {
               <div>
                 <Switch
                   label="费用与余额"
-                  hint="按上方间隔查本月账单和账户余额，显示在服务器卡片上；需要 RAM 具备 BSS 只读权限"
+                  hint="查询本月实例费用、账户总账单和余额；需要 RAM 具备 BSS 只读权限"
                   checked={form.billing_enabled}
                   onChange={(value) => patch((draft) => (draft.billing_enabled = value))}
                 />
@@ -707,6 +708,12 @@ export default function SettingsDrawer({ settings, onClose, onSaved }: Props) {
                         draft.notify_on_breaker = value
                       })
                     }
+                  />
+                  <Switch
+                    label="开关机通知"
+                    hint="手动或按保活时段启停时，确认开机或下发停机指令后提醒。抢占恢复和换班不重复通知。"
+                    checked={form.notify_on_power}
+                    onChange={(value) => patch((draft) => (draft.notify_on_power = value))}
                   />
                   <Switch
                     label="换班异常"

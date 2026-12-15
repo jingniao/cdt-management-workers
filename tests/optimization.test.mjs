@@ -219,7 +219,7 @@ test('billing honors six hour interval and explicit manual refresh',async t=>{
  const env=environment(t);const id=await repo.upsertServer(env,payload('A'));const billing=await load('billing');
  const now=Math.floor(Date.now()/1000);const cycle=billing.currentCycle(await repo.getSettings(env));
  env.DB.db.prepare('UPDATE servers SET billing_updated_at=?,billing_cycle=? WHERE id=?').run(now-5*3600,cycle,id);
- let bills=0;globalThis.fetch=async input=>{if(new URL(input).searchParams.get('Action')==='DescribeInstanceBill'){bills++;return Response.json({Code:'Success',Data:{Items:[{PretaxAmount:'10'}]}})}return Response.json({Code:'Success',Data:{AvailableAmount:'100',Currency:'CNY'}})};
+ let bills=0;globalThis.fetch=async input=>{if(new URL(input).searchParams.get('Action')==='QueryBillOverview')return Response.json({Code:'Success',Data:{Items:[]}});if(new URL(input).searchParams.get('Action')==='DescribeInstanceBill'){bills++;return Response.json({Code:'Success',Data:{Items:[{PretaxAmount:'10'}]}})}return Response.json({Code:'Success',Data:{AvailableAmount:'100',Currency:'CNY'}})};
  assert.equal(await billing.refreshDue(env),0);assert.equal(bills,0);
  env.DB.db.prepare('UPDATE servers SET billing_updated_at=? WHERE id=?').run(now-6*3600,id);
  assert.equal(await billing.refreshDue(env),1);assert.equal(bills,1);
@@ -260,4 +260,91 @@ test('manual completion requires a fresh successful read and can finish after a 
  assert.equal((await repo.getEvent(f.env,event)).status,'running');
  f.env.DB.db.prepare('UPDATE events SET pending_ts=? WHERE id=?').run(Math.floor(Date.now()/1000)-900,event);
  f.controls.badRead='';await shift.reconcileAll(f.env);assert.equal((await repo.getEvent(f.env,event)).status,'done');
+});
+
+test('account bill groups product rows and cannot carry last month into a partial refresh', async t => {
+  const env = environment(t);
+  const id = await repo.upsertServer(env, payload('bill'));
+  const billing = await load('billing');
+  let denied = false;
+  globalThis.fetch = async input => {
+    const params = new URL(input).searchParams;
+    switch (params.get('Action')) {
+      case 'DescribeInstanceBill':
+        return Response.json({ Data: { Items: [{ PretaxAmount: '2' }] } });
+      case 'QueryAccountBalance':
+        return Response.json({ Data: { AvailableAmount: '100', Currency: 'CNY' } });
+      case 'QueryBillOverview':
+        if (denied) return Response.json({ Code: 'Forbidden' }, { status: 403 });
+        return Response.json({ Data: { Items: { Item: [
+          { ProductDetail: 'CDT', AfterTaxAmount: '1.25' },
+          { ProductName: 'ECS', PretaxAmount: 2, Tax: 0.15 },
+          { ProductDetail: 'CDT', AfterTaxAmount: -0.25 },
+          { ProductDetail: 'EIP', AfterTaxAmount: 0 },
+        ] } } });
+      default: throw Error('Unexpected request');
+    }
+  };
+  await billing.refreshServer(env, id);
+  const summary = () => repo.getServer(env, id).then(server => billing.summaryOf(server));
+  const first = await summary();
+  assert.equal(first.monthly_cost, 2);
+  assert.equal(first.account_monthly_cost, 3.15);
+  assert.deepEqual(first.account_bill_items, [{ product: 'ECS', amount: 2.15 }, { product: 'CDT', amount: 1 }]);
+  denied = true;
+  await billing.refreshServer(env, id);
+  assert.equal((await summary()).account_monthly_cost, 3.15);
+  env.DB.db.prepare("UPDATE servers SET billing_cycle='2020-01' WHERE id=?").run(id);
+  await billing.refreshServer(env, id);
+  const next = await summary();
+  assert.equal(next.monthly_cost, 2);
+  assert.equal(next.account_monthly_cost, null);
+  assert.equal(next.account_bill_items, null);
+  assert.match(next.error, /账户账单查询失败/);
+});
+
+test('daily report and event footer use separate local dates at midnight', async t => {
+  const env = environment(t);
+  const id = await repo.upsertServer(env, payload('day'));
+  const midnight = Date.parse('2026-11-15T16:00:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now: midnight + 600000 });
+  for (const [offset, used] of [[-3600, 10], [-60, 12.5], [0, 13], [600, 14]]) {
+    env.DB.db.prepare("INSERT INTO traffic_samples(server_id,ts,used,status) VALUES(?,?,?,'Running')")
+      .run(id, midnight / 1000 + offset, used);
+  }
+  const config = { timezone: 'Asia/Shanghai', notify_wh_enabled: '1', notify_wh_url: 'https://notify.example.invalid' };
+  const sent = [];
+  globalThis.fetch = async (_, opts) => { sent.push(JSON.parse(opts.body)); return new Response('ok'); };
+  await shift.dailyReport(env, config, false, '2026-11-15');
+  assert.match(sent[0].text, /当日流量：2\.50 GB/);
+  assert.doesNotMatch(sent[0].text, /流量与费用/);
+  const message = await notify.withTrafficFooter(env, config, { kind: 'test', body: 'test' });
+  assert.match(message.body, /当日流量：1\.00 GB/);
+});
+
+test('manual power alerts wait for start confirmation, deduplicate stops and respect opt-out', async t => {
+  const {env, gid, ids} = await pairFixture(t);
+  await repo.deleteGroup(env, gid);
+  await repo.setSettings(env, { notify_wh_enabled: '1', notify_wh_url: 'https://notify.example.invalid/hook' });
+  const cloud = globalThis.fetch;
+  const sent = [];
+  globalThis.fetch = async (input, opts) => {
+    if (new URL(input).hostname !== 'notify.example.invalid') return cloud(input, opts);
+    sent.push(JSON.parse(opts.body));
+    return new Response('ok');
+  };
+  await shift.manualAction(env, ids.A, 'stop');
+  await shift.manualAction(env, ids.A, 'stop');
+  assert.deepEqual(sent.map(m => m.kind), ['power_off']);
+  assert.match(sent[0].title, /i-A/);
+  assert.match(sent[0].text, /账户当月账单/);
+  await shift.reconcileAll(env);
+  await shift.manualAction(env, ids.A, 'start');
+  assert.equal(sent.length, 1);
+  await shift.reconcileAll(env);
+  await shift.reconcileAll(env);
+  assert.deepEqual(sent.map(m => m.kind), ['power_off', 'power_on']);
+  await repo.setSettings(env, { notify_on_power: '0' });
+  await shift.manualAction(env, ids.A, 'stop');
+  assert.equal(sent.length, 2);
 });

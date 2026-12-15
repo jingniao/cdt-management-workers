@@ -63,6 +63,20 @@ export interface InstanceBill {
   site: string;
 }
 
+/** One product's share of the account monthly bill. */
+export interface BillOverviewItem {
+  product: string;
+  amount: number;
+}
+
+/** Account-level monthly bill: the sum of AfterTaxAmount across all products. */
+export interface AccountBillOverview {
+  total: number;
+  /** Per-product breakdown, largest first. */
+  items: BillOverviewItem[];
+  site: string;
+}
+
 // ---------------------------------------------------------------------------
 // Endpoints (aliyun.py: _endpoints / bss_endpoint, lines ~150-175)
 // ---------------------------------------------------------------------------
@@ -437,6 +451,66 @@ export async function getInstanceBill(
     seen.add(token);
   }
   throw new AliyunError("账单页数超出限制，未显示不完整金额");
+}
+
+/**
+ * Account-level monthly bill (QueryBillOverview, BSS 2017-12-14): the sum
+ * of AfterTaxAmount across every product for the billing cycle — what the
+ * account actually owes this month. DescribeInstanceBill (getInstanceBill)
+ * only covers the instance itself; CDT traffic, disks, EIP and anything
+ * else under the same account bill under other products and never show up
+ * in the instance figure, which is why the panel's "当月费用" can read far
+ * lower than the real monthly bill. Same BSS read permission
+ * (AliyunBSSReadOnlyAccess) and site fallback as the other BSS calls.
+ */
+export async function getBillOverview(
+  env: Env,
+  account: AliyunAccount,
+  cycle: string,
+): Promise<AccountBillOverview> {
+  if (isDryRun(env)) {
+    return {
+      total: Math.round(parseFloat(mockState(env, account).cost) * 100) / 100,
+      items: [],
+      site: account.site || "china",
+    };
+  }
+  let data: Record<string, unknown>;
+  let site: string;
+  try {
+    ({ data, site } = await bssWithSiteFallback(account, "QueryBillOverview", {
+      BillingCycle: cycle,
+    }));
+  } catch (exc) {
+    throw new AliyunError(`账户账单查询失败：${briefError(exc)}`);
+  }
+  const dataObj = data["Data"] as Record<string, unknown> | undefined;
+  let items: unknown = dataObj?.["Items"];
+  // Some responses wrap the array as {"Item": [...]}.
+  if (items !== null && typeof items === "object" && !Array.isArray(items)) {
+    items = (items as Record<string, unknown>)["Item"] ?? [];
+  }
+  if (!Array.isArray(items)) throw new AliyunError("账户账单查询失败：缺少产品明细");
+  let total = 0;
+  const byProduct = new Map<string, number>();
+  for (const item of items) {
+    const amount = item?.AfterTaxAmount;
+    const n = amount == null || amount === ""
+      ? Number(item?.PretaxAmount) + Number(item?.Tax ?? 0)
+      : Number(amount);
+    if (!Number.isFinite(n)) throw new AliyunError("账户账单查询失败：产品金额无效");
+    total += n;
+    const label = [item.ProductDetail, item.ProductName, item.ProductCode, item.PipCode, item.Item]
+      .map((v) => typeof v === "string" ? v.trim() : "")
+      .find(Boolean) ?? "其他";
+    byProduct.set(label, (byProduct.get(label) ?? 0) + n);
+  }
+  // Group before rounding. Refunds and adjustments also contribute to the bill.
+  const details = Array.from(byProduct, ([product, value]) => ({
+    product, amount: Math.round(value * 100) / 100,
+  })).filter((item) => item.amount !== 0);
+  details.sort((a, b) => b.amount - a.amount);
+  return { total: Math.round(total * 100) / 100, items: details, site };
 }
 
 // ---------------------------------------------------------------------------

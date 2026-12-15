@@ -29,6 +29,8 @@
  * SIMPLIFIED notes are inline where a branch could not be ported 1:1.
  */
 import type { Env } from "./env";
+import { dayKey, pad2, tzParts, zonedToUtc } from "./timezone";
+export { dayKey, tzParts, type TzParts } from "./timezone";
 import * as repo from "./repo";
 import * as aliyun from "./aliyun";
 import * as messages from "./messages";
@@ -175,7 +177,7 @@ function membersOf(group: GroupLike): MemberLike[] {
 
 /** messages.ServerInfo view of a server row (structural cast). */
 function info(server: ServerView): ServerInfo {
-  return server as unknown as ServerInfo;
+  return server;
 }
 
 function infos(servers: ServerView[]): ServerInfo[] {
@@ -214,81 +216,6 @@ function emptyRun(): ShiftRun {
 // ---------------------------------------------------------------------------
 // Timezone helpers (Intl-based; Workers has no zoneinfo/tzdata)
 // ---------------------------------------------------------------------------
-
-export interface TzParts {
-  year: number;
-  month: number;
-  day: number;
-  hour: number;
-  minute: number;
-  second: number;
-}
-
-export function tzParts(tz: string, ts: number): TzParts {
-  const fmt = new Intl.DateTimeFormat("en-US", {
-    timeZone: tz,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-  });
-  const out: TzParts = {
-    year: 1970,
-    month: 1,
-    day: 1,
-    hour: 0,
-    minute: 0,
-    second: 0,
-  };
-  for (const part of fmt.formatToParts(new Date(ts * 1000))) {
-    if (part.type === "year") out.year = Number(part.value);
-    else if (part.type === "month") out.month = Number(part.value);
-    else if (part.type === "day") out.day = Number(part.value);
-    else if (part.type === "hour") out.hour = Number(part.value) % 24;
-    else if (part.type === "minute") out.minute = Number(part.value);
-    else if (part.type === "second") out.second = Number(part.value);
-  }
-  return out;
-}
-
-/** Offset of `tz` from UTC at `ts`, in milliseconds. */
-function tzOffsetMs(tz: string, ts: number): number {
-  const p = tzParts(tz, ts);
-  return (
-    Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) -
-    ts * 1000
-  );
-}
-
-/** Wall-clock time in `tz` -> UTC epoch seconds. */
-function zonedToUtc(
-  tz: string,
-  year: number,
-  month: number,
-  day: number,
-  hour: number,
-  minute: number,
-  second = 0,
-): number {
-  const base = Date.UTC(year, month - 1, day, hour, minute, second);
-  let guess = base;
-  for (let i = 0; i < 3; i++) {
-    guess = base - tzOffsetMs(tz, guess / 1000);
-  }
-  return Math.floor(guess / 1000);
-}
-
-function pad2(n: number): string {
-  return String(n).padStart(2, "0");
-}
-
-export function dayKey(tz: string, ts: number): string {
-  const p = tzParts(tz, ts);
-  return `${p.year}-${pad2(p.month)}-${pad2(p.day)}`;
-}
 
 export function monthDays(year: number, month: number): number {
   // month is 1-based; day 0 of the next month = last day of this month.
@@ -1371,6 +1298,7 @@ async function keepaliveRest(
   env: Env,
   server: ServerView,
   windowText: string,
+  config: Config,
 ): Promise<void> {
   const serverId = server.id;
   const label = server.label || `#${serverId}`;
@@ -1429,6 +1357,19 @@ async function keepaliveRest(
     steps: [`已下发停机指令（${messages.modeLabel(mode)}）`],
     awaitStop: true,
   });
+  // 窗口结束要停机：停机指令已被接受、实例还没停稳时发一次。restFlag
+  // 是“这一轮休止只处理一次”的标记，通知跟它走，不会重复发。
+  if (config.notify_on_power === "1") {
+    try {
+      await notify.sendAll(
+        env,
+        config,
+        messages.powerOff(info(server), messages.SCOPE_KEEPALIVE, mode),
+      );
+    } catch {
+      // 通知失败绝不能让对账轮次报错。
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1585,7 +1526,7 @@ async function reconcileKeepalives(
     const [inWindow, windowText] = keepaliveWindowDetail(item, nowTs, tz);
     const restFlag = `keepalive_rest:${serverId}`;
     if (!inWindow) {
-      await keepaliveRest(env, server, windowText);
+      await keepaliveRest(env, server, windowText, config);
       results.push({
         keepalive: serverId,
         label: server.label,
@@ -3449,6 +3390,23 @@ export async function manualAction(
     },
   );
   await repo.addEventProgress(env, eventId, `已下发${label}指令`);
+  if (action === "stop") {
+    // 关机前提醒：停机指令已被接受、实例还没停稳时发。指令失败时上面
+    // 已经抛错，不会走到这里，也就不会误报。
+    const config = await repo.getSettings(env);
+    if (config.notify_on_power === "1") {
+      try {
+        const results = await notify.sendAll(
+          env,
+          config,
+          messages.powerOff(info(server), messages.SCOPE_MANUAL, stopMode || null),
+        );
+        await notify.noteNotify(env, eventId, results, "关机通知");
+      } catch {
+        // 通知失败绝不能让一次已经下发的关机动作报错。
+      }
+    }
+  }
 
   return {
     status: "pending",
@@ -3506,6 +3464,8 @@ export async function dailyReport(env: Env, suppliedConfig?: Config, refresh = t
   const message = messages.dailyReport(
     infos(servers),
     ymdHm(Math.floor(Date.now() / 1000), tz),
+    await notify.dailyTraffic(env, tz, today),
+    today,
   );
   const results = await notify.sendAll(env, config, message);
   await repo.setFlag(env, flag);
@@ -3669,6 +3629,29 @@ async function confirmPendingEvents(env: Env, config: Config): Promise<void> {
         }
       }
 
+      // 已开机提醒：手动开机、窗口到点开机在确认 Running 后发。保活抢占
+      // 拉起上面已经发了「抢占恢复」，不再重复发；窗口到点开机只发这条
+      // 中性的已开机，不发「疑被抢占」（那是计划内的开关，不是被抢）。
+      if (target === "Running" && config.notify_on_power === "1") {
+        const scope =
+          kind === "manual"
+            ? messages.SCOPE_MANUAL
+            : kind === "keepalive" && quiet
+              ? messages.SCOPE_KEEPALIVE
+              : "";
+        if (scope) {
+          try {
+            const results = await notify.sendAll(
+              env,
+              config,
+              messages.powerOn(info(fresh), ddnsStatus, scope),
+            );
+            await notify.noteNotify(env, event.id, results, "开机通知");
+          } catch (exc) {
+            await record(`通知发送失败：${briefExc(exc)}`, "❌ 通知发送失败");
+          }
+        }
+      }
     }
 
     let summary = steps.join(" / ");

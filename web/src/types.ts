@@ -12,10 +12,14 @@ export type Managed = {
   keepalive_id?: number
 }
 
-/** 费用快照：本月账单 + 账户余额，来自 BSS（慢数据，后台定时刷新） */
+/** 费用快照：本月账单 + 账户账单 + 账户余额，来自 BSS（慢数据，后台定时刷新） */
 export type Billing = {
-  /** 本月税前消费；null = 还没查到（刚添加 / 缺 BSS 权限） */
+  /** 本月实例账单（DescribeInstanceBill，仅这台实例）；null = 还没查到（刚添加 / 缺 BSS 权限） */
   monthly_cost: number | null
+  /** 账户当月账单（QueryBillOverview 各产品税后金额之和）；null = 还没查到 */
+  account_monthly_cost: number | null
+  /** 账户账单按产品明细（金额从大到小）；null = 还没查到 */
+  account_bill_items: { product: string; amount: number }[] | null
   /** 账户可用额度；null = 还没查到 */
   balance: number | null
   currency: string
@@ -218,6 +222,7 @@ export type Settings = {
   notify_on_limit_stop: boolean
   notify_on_error: boolean
   notify_on_keepalive: boolean
+  notify_on_power: boolean
   ddns: {
     enabled: boolean
     provider: string
@@ -295,6 +300,8 @@ export function emptyServer(): Server {
     secret_configured: false,
     billing: {
       monthly_cost: null,
+      account_monthly_cost: null,
+      account_bill_items: null,
       balance: null,
       currency: 'CNY',
       cycle: '',
