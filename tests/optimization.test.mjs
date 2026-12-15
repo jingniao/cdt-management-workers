@@ -29,6 +29,59 @@ async function pairFixture(t, initial={A:'Running',B:'Stopped'}){
  return {env,ids,gid,state,traffic,ops,controls,round,run};
 }
 
+test('CDT timeouts retry once within a round; only failed rounds create a read incident', async t => {
+  const { env, ids, gid, ops, traffic } = await pairFixture(t);
+  await repo.deleteGroup(env, gid);
+  await repo.addKeepalive(env, ids.A, true);
+  traffic.A = 12;
+  const cloud = globalThis.fetch;
+  const nonces = [];
+  let failures = 1;
+  globalThis.fetch = async url => {
+    const params = new URL(url).searchParams;
+    if (params.get('Action') === 'ListCdtInternetTraffic' && params.get('AccessKeyId') === 'fake-A') {
+      nonces.push(params.get('SignatureNonce'));
+      if (failures > 0) {
+        failures--;
+        throw new DOMException('Operation timed out', 'TimeoutError');
+      }
+    }
+    return cloud(url);
+  };
+  await shift.reconcileAll(env);
+  assert.equal(nonces.length, 2);
+  assert.notEqual(nonces[0], nonces[1]);
+  assert.equal((await repo.getServer(env, ids.A)).traffic_used, 12);
+  assert.equal(await repo.pendingEvent(env, ids.A, 'read_error'), null);
+
+  failures = 6;
+  for (let i = 0; i < 3; i++) await shift.reconcileAll(env);
+  assert.equal(nonces.length, 8);
+  const event = await repo.pendingEvent(env, ids.A, 'read_error');
+  assert.equal(event.level, 'error');
+  assert.match(event.detail, /CDT 流量查询失败：首次等待响应超时，重试仍失败/);
+  assert.equal((await repo.getServer(env, ids.A)).traffic_used, 12);
+  assert.equal(ops.length, 0);
+  await shift.reconcileAll(env);
+  assert.equal(await repo.pendingEvent(env, ids.A, 'read_error'), null);
+  assert.match((await repo.getEvent(env, event.id)).detail, /连续 3 轮/);
+  assert.equal(await repo.flagValue(env, 'read_err:' + ids.A), 0);
+});
+
+test('CDT permission failures and timed-out ECS writes are never replayed', async () => {
+  const calls = [];
+  globalThis.fetch = async url => {
+    const action = new URL(url).searchParams.get('Action');
+    calls.push(action);
+    if (action === 'ListCdtInternetTraffic') return Response.json({ Code: 'Forbidden' }, { status: 403 });
+    throw new DOMException('Operation timed out', 'TimeoutError');
+  };
+  await assert.rejects(aliyun.getTrafficGb({}, account), /鉴权失败/);
+  await assert.rejects(aliyun.startInstance({}, account), /超时/);
+  await assert.rejects(aliyun.stopInstance({}, account, 'StopCharging', true), /超时/);
+  assert.deepEqual(calls, ['ListCdtInternetTraffic', 'StartInstances', 'StopInstances']);
+});
+
 test('slow anonymous login does not occupy the mutation queue or skip cron',async t=>{
  const env=environment(t);const auth=credentials(await setup(env));await repo.setSettings(env,{daily_report_enabled:'0',billing_enabled:'0'});const plane=new ControlPlane({},env);
  let controller;const body=new ReadableStream({start(c){controller=c;c.enqueue(new TextEncoder().encode('{"username":"nobody","password":"wrong"'))}});

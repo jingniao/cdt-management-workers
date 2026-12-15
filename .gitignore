@@ -1,6 +1,8 @@
 node_modules/
 .dev.vars
 .wrangler/
+.wrangler-d1-*.toml
+.d1-database-id
 dist/
 web/node_modules/
 web/dist/

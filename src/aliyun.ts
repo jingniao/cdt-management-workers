@@ -172,7 +172,8 @@ function errorHost(text: string): string {
  * notifications. Mirrors Python `brief_error` (without SDK exception types).
  */
 export function briefError(exc: unknown): string {
-  const text = exc instanceof Error ? `${exc.name}: ${exc.message}` : String(exc);
+  const text = exc instanceof AliyunError ? exc.message
+    : exc instanceof Error ? `${exc.name}: ${exc.message}` : String(exc);
   const low = text.toLowerCase();
   const host = errorHost(text);
   if (NET_ERROR_HINTS.some((h) => low.includes(h))) {
@@ -277,18 +278,27 @@ async function rpcCall<T>(
   domain: string,
   account: AliyunAccount,
   params: Record<string, string>,
+  timeoutMs = HTTP_TIMEOUT_MS,
 ): Promise<T> {
   const url = await signRpcUrl(domain, account, params);
+  const signal = AbortSignal.timeout(timeoutMs);
   let res: Response;
   try {
-    res = await fetch(url, { signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
+    res = await fetch(url, { signal });
   } catch (err) {
-    throw new AliyunError(briefError(err));
+    const text = String(err).toLowerCase();
+    if (signal.aborted || TIMEOUT_HINTS.some(h => text.includes(h))) {
+      throw new AliyunError("等待响应超时", "timeout");
+    }
+    throw new AliyunError(briefError(err), NET_ERROR_HINTS.some(h => text.includes(h)) ? "network" : "");
   }
   let data: unknown;
   try {
     data = await res.json();
-  } catch {
+  } catch (err) {
+    if (signal.aborted || (err instanceof Error && err.name === "TimeoutError")) {
+      throw new AliyunError("读取响应超时", "timeout");
+    }
     throw new AliyunError(`接口返回非 JSON（HTTP ${res.status}）`);
   }
   // NOTE: Aliyun RPC success responses may still carry a `Code` field —
@@ -528,15 +538,24 @@ export async function getTrafficGb(env: Env, account: AliyunAccount): Promise<nu
   if (isDryRun(env)) {
     return parseFloat(mockState(env, account).traffic);
   }
+  const query = (timeoutMs: number) => rpcCall<Record<string, unknown>>(CDT_DOMAIN, account, {
+    Action: "ListCdtInternetTraffic",
+    Version: CDT_VERSION,
+    RegionId: CDT_REGION,
+  }, timeoutMs);
   let data: Record<string, unknown>;
   try {
-    data = await rpcCall<Record<string, unknown>>(CDT_DOMAIN, account, {
-      Action: "ListCdtInternetTraffic",
-      Version: CDT_VERSION,
-      RegionId: CDT_REGION,
-    });
+    data = await query(HTTP_TIMEOUT_MS);
   } catch (exc) {
-    throw new AliyunError(`CDT 流量查询失败：${briefError(exc)}`);
+    // Re-sign just this read. Never replay an instance action or an API rejection.
+    if (!(exc instanceof AliyunError) || !["timeout", "network"].includes(exc.kind)) {
+      throw new AliyunError(`CDT 流量查询失败：${briefError(exc)}`);
+    }
+    try {
+      data = await query(4_000);
+    } catch (retry) {
+      throw new AliyunError(`CDT 流量查询失败：首次${briefError(exc)}，重试仍失败：${briefError(retry)}`);
+    }
   }
   const details = (data["TrafficDetails"] as TrafficDetail[] | undefined) ?? [];
   if (!Array.isArray(details) || details.length === 0) return null;

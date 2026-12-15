@@ -808,7 +808,7 @@ async function readError(
 ): Promise<void> {
   const now = Math.floor(Date.now() / 1000);
   const tzName = opts.tzName ?? "Asia/Shanghai";
-  const brief = briefExc(opts.exc);
+  const brief = aliyun.briefError(opts.exc);
   const count = await repo.bumpFlag(env, `read_err:${opts.serverId}`);
   const interval = await retryInterval(env);
   const event = await repo.pendingEvent(env, opts.serverId, "read_error");
@@ -823,7 +823,7 @@ async function readError(
       status: "running",
       pendingKind: "read_error",
     });
-    await repo.addEventProgress(env, eid, `${hms(now, tzName)} 第 1 次失败：${brief}`);
+    await repo.addEventProgress(env, eid, `${hms(now, tzName)} 第 1 轮读取失败：${brief}`);
     return;
   }
   const eid = event.id;
@@ -834,7 +834,7 @@ async function readError(
     await repo.addEventProgress(
       env,
       eid,
-      `${hms(now, tzName)} 第 ${count} 次失败：${brief}`,
+      `${hms(now, tzName)} 第 ${count} 轮读取失败：${brief}`,
     );
   }
   if (count >= READ_ERROR_ESCALATE) {
@@ -860,7 +860,7 @@ async function readRecovered(
   await repo.addEventProgress(env, eid, `${hms(now, tzName)} 已恢复`);
   await repo.updateEvent(env, eid, {
     title: opts.title,
-    detail: `${hms(now, tzName)} 恢复正常（此前连续失败 ${count} 次，持续约 ${minutes} 分钟）`,
+    detail: `${hms(now, tzName)} 恢复正常（此前连续 ${count} 轮读取失败，距首次失败约 ${minutes} 分钟）`,
     level: "info",
   });
   await repo.finishEvent(env, eid, "done");

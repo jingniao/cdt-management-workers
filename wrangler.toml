@@ -3,11 +3,11 @@ main = "src/index.ts"
 compatibility_date = "2026-11-11"
 compatibility_flags = ["nodejs_compat"]
 
-# Existing production D1 database. Other deployments must use their own ID.
+# npm run deploy injects D1_DATABASE_ID into a temporary copy.
 [[d1_databases]]
 binding = "DB"
 database_name = "cdt-management"
-database_id = "880598fb-6e8c-4fb8-9ef9-9845011dc19d"
+database_id = "00000000-0000-0000-0000-000000000000"
 
 [[durable_objects.bindings]]
 name = "CONTROL_PLANE"

@@ -8,11 +8,11 @@
 # 脚本会依次做：
 #   1. 检查 node / npm / wrangler 登录
 #   2. npm install + 构建前端 (npm run build:web)
-#   3. 创建 D1 数据库（若 wrangler.toml 里的 database_id 还是占位符），
-#      并把真实 database_id 写回 wrangler.toml
+#   3. 首次部署时创建 D1 数据库，
+#      在本地保存 ID，不修改 wrangler.toml
 #   4. 应用 D1 迁移（本地 + 远端）
 #   5. 仅补充缺失的 SESSION_SECRET / ENCRYPTION_KEY，保留已有密钥
-#   6. npx wrangler deploy
+#   6. 绑定同一个数据库并发布
 #
 # 注意：密钥只会通过 `wrangler secret put` 进 Cloudflare，不会写进任何文件。
 # 部署前请先在不重要的实例上测试；本项目尚未用真实阿里云账号验证过。
@@ -31,7 +31,7 @@ step() { echo; echo "== $1 =="; }
 
 # ---------- 1. 检查 ----------
 step "检查环境"
-command -v node >/dev/null || { echo "找不到 node，请先安装 Node.js 18+"; exit 1; }
+command -v node >/dev/null || { echo "找不到 node，请先安装 Node.js 22.13+"; exit 1; }
 command -v npm >/dev/null || { echo "找不到 npm"; exit 1; }
 echo "node: $(node --version)  npm: $(npm --version)"
 
@@ -61,35 +61,22 @@ fi
 
 # ---------- 3. D1 ----------
 step "D1 数据库"
-DB_ID=$(grep -oE 'database_id = "[^"]+"' wrangler.toml | cut -d'"' -f2 || true)
-if [[ "$DB_ID" == "00000000-0000-0000-0000-000000000000" || -z "$DB_ID" ]]; then
+if [[ -z "${D1_DATABASE_ID+x}" && ! -f .d1-database-id ]] &&
+   grep -q '^database_id = "00000000-0000-0000-0000-000000000000"' wrangler.toml; then
   echo "正在创建 D1 数据库 cdt-management …"
   CREATE_OUT=$(npx wrangler d1 create cdt-management)
-  echo "$CREATE_OUT"
-  NEW_ID=$(echo "$CREATE_OUT" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -n 1)
+  NEW_ID=$(echo "$CREATE_OUT" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -n 1 || true)
   if [[ -z "$NEW_ID" ]]; then
-    echo "没能从 wrangler 输出里拿到 database_id，请手动创建并填进 wrangler.toml"
+    echo "未能识别新库 ID，请在环境变量 D1_DATABASE_ID 中指定后重试。"
     exit 1
   fi
-  # 把占位符换成真实 ID（只替换 database_id 这一行）
-  python3 - "$NEW_ID" <<'PY'
-import re, sys
-new_id = sys.argv[1]
-p = "wrangler.toml"
-s = open(p).read()
-s, n = re.subn(r'database_id = "[^"]+"', f'database_id = "{new_id}"', s, count=1)
-assert n == 1, "wrangler.toml 里没找到 database_id"
-open(p, "w").write(s)
-print(f"database_id 已写入 wrangler.toml: {new_id}")
-PY
-else
-  echo "D1 已配置，database_id: $DB_ID"
+  printf '%s\n' "$NEW_ID" > .d1-database-id
 fi
 
 # ---------- 4. 迁移 ----------
 step "应用 D1 迁移"
-npx wrangler d1 migrations apply DB --local
-npx wrangler d1 migrations apply DB --remote
+node scripts/wrangler-d1.mjs d1 migrations apply DB --local
+npm run db:migrate
 
 # ---------- 5. Secrets ----------
 step "检查部署密钥（已有密钥保留，其余配置在面板填写）"
@@ -97,7 +84,7 @@ bash scripts/setup-secrets.sh
 
 # ---------- 6. 部署 ----------
 step "部署到 Cloudflare Workers"
-npx wrangler deploy
+node scripts/wrangler-d1.mjs deploy
 
 echo
 echo "部署完成。打开上面输出的 workers.dev 地址，用 SESSION_SECRET 验证首次初始化，"
