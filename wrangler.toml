@@ -3,14 +3,11 @@ main = "src/index.ts"
 compatibility_date = "2026-11-11"
 compatibility_flags = ["nodejs_compat"]
 
-# D1 database — create it first, then replace database_id:
-#   npx wrangler d1 create cdt-management
-#   npx wrangler d1 migrations apply cdt-management --local
-#   npx wrangler d1 migrations apply cdt-management --remote
+# Existing production D1 database. Other deployments must use their own ID.
 [[d1_databases]]
 binding = "DB"
 database_name = "cdt-management"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "880598fb-6e8c-4fb8-9ef9-9845011dc19d"
 
 [[durable_objects.bindings]]
 name = "CONTROL_PLANE"
